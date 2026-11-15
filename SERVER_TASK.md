@@ -171,53 +171,66 @@ Open questions now:
 
 ## Current task
 
-**Task id: 2026-11-15-m**
+**Task id: 2026-11-15-n**
 
-Goal: finish the picture of where first-token time goes for long prompts, and find out
-what limits chunk overlap. No new export is needed. Reuse the task g prefill export and
-the kept `retain_full_kv` decode export.
+This replaces task m. Task m (20B) is dropped, because the user has now given you the real
+pieces: the older serving image, the launch command and prebuilt 120B prefill and decode
+builds. Finish the set-up you already planned with the user (3 prefill + 3 decode workers,
+4 devices each, your own container, offline). Then measure the bug on that build.
 
-The user has given a standing go-ahead for the tests in this file. You do not need to ask
-before starting your own serving container from the same local image and in the same way
-as task g. Still ask before deleting anything you did not create in this task, before
-using another image, and before anything that touches other users.
+Rules for this task:
 
-### Step 0. Branch
+- Keep the launch command as given, apart from the host changes you already listed. List
+  every flag and environment variable of the final command in the results file, and mark
+  the ones you changed. Say if `VLLM_QAIC_USE_FULL_KV_TRANSFER` is set.
+- Freeing Docker space that is not yours is the user's or an admin's call. Do not prune.
+- No fix and no tuning in steps 1 to 4. Do not patch code in the image.
+- Read the bug report on this machine for the sizes and times to compare with. Keep its
+  numbers out of tracked files.
 
-`git fetch`, then `git checkout gpt-oss-ttft-diagnosis` (the checkout was on the older
-branch for task k). Confirm `git diff origin/main --stat` shows only `SERVER_TASK.md`.
+### Step 1. Start-up
 
-### Step 1. Long prompts, default overlap
+Time from launch to each worker ready. Which worker is slowest and what its log shows in
+that time. Chunk length and pipeline stages per prefill worker, read from the logs.
 
-Setup as task k part C fix: gpt-oss-20b, 1 prefill + 1 decode, context 32768, 256 chunk,
-4 devices per worker, decode batch 1, decode `retain_full_kv: true`. First token through
-the proxy, streaming, temperature 0, one request at a time, 3 requests per size, median.
-Sizes by server `prompt_tokens`: about 100, 2000, 8000, 16000, 28000. For each size give
-chunks, first token, stage times per chunk (first token / 0.226 / chunks) and whether the
-text is right. Also give decode ms per token at 100 and at 28000.
+### Step 2. Reproduce
 
-### Step 2. What limits chunks in flight
+Through the proxy, streaming, temperature 0, unique prefix, one request at a time,
+5 requests per size, median and min-max. Sizes by server `prompt_tokens`: about 100, 250,
+260, 510, 520, 765, 775, 1020, 1030, then 3 requests each at 4000, 8000, 16000, 28000.
+Give chunks, first token, and first token divided by chunks. Also decode tokens per second
+at 100 and at 28000. Is the text right at 100, 140, 1030 and 8000?
 
-- Name the exact setting or code line that holds the prefill worker at 2 chunks in flight
-  (file and line inside the image, no source copied into the report).
-- Is there a launch flag, environment variable or override that raises it? Quote its name
-  and its help text in one line.
-- If there is one, restart the prefill worker with it set to 4 (pipeline depth) and repeat
-  sizes 1000, 4000 and 16000: first token, stage times per chunk, text right or wrong.
-  If there is none, say so and skip the run. Do not patch code.
+### Step 3. Where the time goes
 
-### Step 3. Is `retain_full_kv` documented
+For one request at 100, 1030 and 8000 tokens, a timeline in ms from the client send, from
+the worker and proxy logs (raise log level by flag or environment variable if needed):
+proxy receives; prefill worker receives; each chunk enters and leaves the device pipeline
+(per stage if the logs give it); KV written and registered; prefill reply at the proxy;
+decode worker receives; KV fetched and bound; first decode step done; first token at the
+client. Then one line each: scheduling, KV hand-off, prefill device time, first decode
+step. State the stage time and how many chunks are in flight at once.
 
-Look in the image and in the SDK serving docs on this machine for the recommended compile
-or launch settings for gpt-oss. Does any of them set `retain_full_kv`, or a prefill chunk
-length other than 256? One line each, with the file path.
+### Step 4. Memory and repeatability, short
+
+- Worker and hand-off service memory (RSS) and `/dev/shm` use before and after 200 short
+  requests. Growth per request.
+- The same 500-token prompt 20 times at temperature 0: how many distinct answers.
+
+### Step 5. Only if steps 1 to 4 are done
+
+If the launch command has a prefill chunk flag, restart with half the chunk and repeat
+sizes 100, 520, 1030 and 8000. If the prebuilt prefill build cannot run at that chunk,
+give the error line and stop.
 
 ### Report for this task
 
-Up to 35 lines.
+Up to 45 lines, split into `PART 1/2` and `PART 2/2`.
 
-- Step 0: branch and diff.
-- Step 1: table of size, chunks, first token, stage times per chunk, text; decode ms/token.
-- Step 2: the limit, the setting, and the table if run.
-- Step 3: two lines.
+- Set-up: workers, devices, what differs from the given command.
+- Step 1: ready times, chunk length, stages.
+- Step 2: table; flat inside a chunk or not; size of the step at each boundary; text.
+- Step 3: three timelines as compact rows, the four shares, stage time, chunks in flight.
+- Step 4: growth per request, distinct answers.
+- Step 5: table or the error.
 - Cleanup state and disk left.

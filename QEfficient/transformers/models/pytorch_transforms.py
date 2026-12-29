@@ -184,6 +184,12 @@ from transformers.models.mistral3.modeling_mistral3 import (
     Mistral3Model,
     Mistral3RMSNorm,
 )
+from transformers.models.mistral4.modeling_mistral4 import (
+    Mistral4Attention,
+    Mistral4Model,
+    Mistral4MoE,
+    Mistral4RMSNorm,
+)
 from transformers.models.mixtral.modeling_mixtral import (
     MixtralAttention,
     MixtralDecoderLayer,
@@ -575,6 +581,11 @@ from QEfficient.transformers.models.mistral3.modeling_mistral3 import (
     QEffMistral3Model,
     QEffPixtralVisionModel,
 )
+from QEfficient.transformers.models.mistral4.modeling_mistral4 import (
+    QEffMistral4Attention,
+    QEffMistral4Model,
+    QEffMistral4MoE,
+)
 from QEfficient.transformers.models.mixtral_moe.modeling_mixtral import (
     QEffMixtralAttention,
     QeffMixtralDecoderLayer,
@@ -779,6 +790,7 @@ class CustomOpsTransform(ModuleMappingTransform):
         Llama4TextRMSNorm: CustomRMSNormAIC,
         MistralRMSNorm: CustomRMSNormAIC,
         Mistral3RMSNorm: CustomRMSNormAIC,
+        Mistral4RMSNorm: CustomRMSNormAIC,
         MixtralRMSNorm: CustomRMSNormAIC,
         Phi3RMSNorm: CustomRMSNormAIC,
         Qwen2RMSNorm: CustomRMSNormAIC,
@@ -979,6 +991,9 @@ class KVCacheTransform(ModuleMappingTransform):
         # Mistral3
         Mistral3ForConditionalGeneration: QEffMistral3ForConditionalGeneration,
         Mistral3Model: QEffMistral3Model,
+        # Mistral Small 4 uses the Mistral3 multimodal wrapper with an MLA decoder.
+        Mistral4Model: QEffMistral4Model,
+        Mistral4Attention: QEffMistral4Attention,
         # Mixtral
         MixtralAttention: QEffMixtralAttention,
         MixtralDecoderLayer: QeffMixtralDecoderLayer,
@@ -2285,6 +2300,7 @@ class OptimizedMoEMapperTransform(ModuleMappingTransform):
         GraniteMoeMoE: QEffGraniteMoeMoE,
         GraniteMoeExperts: QEffGraniteMoeExperts,
         GraniteMoeTopKRouter: QEffGraniteMoeTopKRouter,
+        Mistral4MoE: QEffMistral4MoE,
         # Mixtral
         MixtralSparseMoeBlock: QEffMixtralSparseMoeBlock,
         # MiniMax M3

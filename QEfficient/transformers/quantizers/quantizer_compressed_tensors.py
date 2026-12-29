@@ -10,6 +10,7 @@ from enum import Enum
 from typing import List, Optional
 
 import torch
+from transformers.core_model_loading import ConversionOps
 from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeTextExperts
 from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
 from transformers.utils import is_compressed_tensors_available
@@ -401,9 +402,13 @@ class QEffFP8Config(QuantizationConfigMixin):
         scale_fmt: str = None,
         weight_block_size: List[int] = None,
         scale_dtype: torch.dtype = torch.bfloat16,
+        modules_to_not_convert: List[str] = None,
+        dequantize: bool = False,
     ):
         self.quant_method = quant_method
         self.activation_scheme = activation_scheme
+        self.modules_to_not_convert = modules_to_not_convert
+        self.dequantize = dequantize
         self.ignored_layers = ignored_layers
         self.kv_cache_scheme = kv_cache_scheme
         self.run_compressed = run_compressed
@@ -552,6 +557,31 @@ def _cast_fp8_scale_dtypes(model: "torch.nn.Module", scale_dtype: torch.dtype) -
             module.scale_dtype = scale_dtype
 
 
+class _Mistral4FP8Dequantize(ConversionOps):
+    """Load static FP8 into ordinary projections before MLA and MoE weight transforms."""
+
+    def convert(self, input_dict, source_patterns, target_patterns, full_layer_name, model, **kwargs):
+        weight_key, scale_key, _ = source_patterns
+        weight = input_dict[weight_key][0]
+        dtype = model.get_parameter(full_layer_name).dtype
+        if scale_key not in input_dict:
+            if weight.dtype == FP8_DTYPE:
+                raise ValueError(f"Missing FP8 scale for {full_layer_name}")
+            # Transformers preserves the source dtype on renamed keys, even for unquantized weights.
+            return {full_layer_name: weight.to(dtype)}
+
+        scale = input_dict[scale_key][0].float()
+        # The fused gate/up projection has a separate scale for each half of every expert.
+        # Scale a view in place to avoid two full FP32 temporaries for a 2^31-element tensor.
+        result = weight.to(dtype, copy=True)
+        if weight.ndim == 3:
+            groups = 2 if full_layer_name.endswith("gate_up_proj") else 1
+            result.view(weight.shape[0], groups, -1).mul_(scale.reshape(weight.shape[0], groups, 1))
+        else:
+            result.mul_(scale.reshape(()))
+        return {full_layer_name: result}
+
+
 class QEffFP8Quantizer(CompressedTensorsHfQuantizer):
     def __init__(self, quantization_config, **kwargs):
         if not isinstance(quantization_config, QEffFP8Config):
@@ -560,11 +590,13 @@ class QEffFP8Quantizer(CompressedTensorsHfQuantizer):
         self.quantization_config = quantization_config
         self.run_compressed = quantization_config.run_compressed
         self.use_fp8_kernel = False
+        self._mistral4_static_fp8 = False
         # -- Handle extra kwargs below --
         self.modules_to_not_convert = kwargs.pop("modules_to_not_convert", [])
         self.modules_to_not_convert = list(
             set(self.modules_to_not_convert if self.modules_to_not_convert else [])
             | set(self.quantization_config.ignored_layers if self.quantization_config.ignored_layers else [])
+            | set(self.quantization_config.modules_to_not_convert or [])
         )
         self.pre_quantized = kwargs.pop("pre_quantized", True)
         self.scale_dtype = getattr(quantization_config, "scale_dtype", torch.bfloat16)
@@ -577,7 +609,7 @@ class QEffFP8Quantizer(CompressedTensorsHfQuantizer):
             )
 
     def update_weight_conversions(self, weight_conversions):
-        """Dequantize DeepSeek FP8 experts before their checkpoint conversion merges them.
+        """Handle fused Mistral4 weights and per-expert DeepSeek checkpoint conversions.
 
         DeepSeek-V4 stores routed experts as separate packed FP4 ``w1``, ``w2``, and
         ``w3`` tensors with per-block ``.scale`` tensors. Its Transformers conversion
@@ -587,6 +619,21 @@ class QEffFP8Quantizer(CompressedTensorsHfQuantizer):
         """
         from transformers.core_model_loading import WeightConverter, WeightRenaming
         from transformers.integrations.finegrained_fp8 import Fp8Dequantize
+
+        if self._mistral4_static_fp8:
+            # Preserve HF's Mistral3 prefix conversions. Collect activation scales with their
+            # weights but leave activation precision to the QAIC compiler.
+            conversions = list(weight_conversions)
+            for name in ("experts.gate_up_proj", "experts.down_proj", "weight"):
+                activation = "activation_scale" if name == "weight" else f"{name}_activation_scale"
+                conversions.append(
+                    WeightConverter(
+                        source_patterns=[f"{name}$", f"{name}_scale_inv$", f"{activation}$"],
+                        target_patterns=name,
+                        operations=[_Mistral4FP8Dequantize()],
+                    )
+                )
+            return conversions
 
         scale_rename = WeightRenaming(source_patterns=r"^(.+)\.scale$", target_patterns=r"\1.weight_scale_inv")
         updated_conversions = [scale_rename]
@@ -640,6 +687,17 @@ class QEffFP8Quantizer(CompressedTensorsHfQuantizer):
         return self.update_dtype(torch_dtype)
 
     def _process_model_before_weight_loading(self, model, **kwargs):
+        text_config = getattr(getattr(model, "config", None), "text_config", None)
+        self._mistral4_static_fp8 = (
+            getattr(text_config, "model_type", None) == "mistral4"
+            and self.quantization_config.weight_block_size is None
+            and self.quantization_config.activation_scheme == "static"
+        )
+        if self._mistral4_static_fp8:
+            # Let Transformers clear quantization metadata after materializing dense weights.
+            self.quantization_config.dequantize = True
+            return
+
         if not self.modules_to_not_convert or "lm_head" not in self.modules_to_not_convert:
             self.modules_to_not_convert.extend(get_keys_to_not_convert(model))
         self.modules_to_not_convert.extend(_get_model_specific_fp8_exclusions(model))

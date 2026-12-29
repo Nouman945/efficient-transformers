@@ -263,13 +263,13 @@ class QEFFMistral3DecoderWrapper(nn.Module):
         batch_index: Optional[torch.LongTensor] = None,
     ):
         inputs_embeds = self.model.model.language_model.get_input_embeddings()(input_ids)
-        mask = input_ids == self.model.config.image_token_index
+        # A generated image token during one-token decode must not advance the image cursor.
+        mask = (input_ids == self.model.config.image_token_index) & (input_ids.shape[1] != torch.tensor(1))
         indices1 = mask.to(torch.int64).cumsum(1) - 1
         indices1 = torch.where(indices1 != -1, indices1 + image_idx, indices1)
-        indices0 = torch.arange(mask.shape[0]).view(-1, 1)
-        image_features_expanded = vision_embeds.unsqueeze(0)[indices0, indices1]
-        image_embeds = torch.where(mask.unsqueeze(-1), image_features_expanded, inputs_embeds)
-        inputs_embeds = torch.where(input_ids.shape[1] == torch.tensor(1), inputs_embeds, image_embeds)
+        # Vision tokens are flattened across images. Text positions must have a valid gather index too.
+        image_features_expanded = vision_embeds[torch.where(mask, indices1, 0)]
+        inputs_embeds = torch.where(mask.unsqueeze(-1), image_features_expanded, inputs_embeds)
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
@@ -425,16 +425,18 @@ class QEffMistral3ForConditionalGeneration(Mistral3ForConditionalGeneration):
         fbs: int = constants.ONNX_EXPORT_EXAMPLE_FBS
 
         # Add data for KV
-        kv_cache_shape = get_padding_shape_from_config(
-            config=self.model.config.text_config,
-            batch_size=fbs if continuous_batching else bs,
-            seq_len=prefill_seq_len,
-        )
-
-        lang_inputs["past_key_values"] = [[] for _ in range(self.model.language_model.config.num_hidden_layers)]
-        for i in range(self.model.language_model.config.num_hidden_layers):
-            for kv in ["key", "value"]:
-                lang_inputs["past_key_values"][i].append(torch.zeros(kv_cache_shape, dtype=self.config.torch_dtype))
+        batch_size = fbs if continuous_batching else bs
+        language_model = self.model.language_model
+        if hasattr(language_model, "get_dummy_pkv_cache"):
+            lang_inputs["past_key_values"] = language_model.get_dummy_pkv_cache(batch_size, prefill_seq_len)
+        else:
+            kv_cache_shape = get_padding_shape_from_config(
+                config=self.model.config.text_config, batch_size=batch_size, seq_len=prefill_seq_len
+            )
+            lang_inputs["past_key_values"] = [
+                [torch.zeros(kv_cache_shape, dtype=self.config.torch_dtype) for _ in range(2)]
+                for _ in range(language_model.config.num_hidden_layers)
+            ]
 
         if comp_ctx_lengths is not None:
             lang_inputs["comp_ctx_lengths"] = torch.randint(0, 100, (40,), dtype=torch.int64)

@@ -263,3 +263,50 @@ tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path=local_mo
 model.generate(prompts=["Hi there!!"], tokenizer=tokenizer)
 ```
 End to End demo examples for various models are available in [**notebooks**](https://github.com/quic/efficient-transformers/tree/main/notebooks) directory. Please check them out.
+
+### Mistral Small 4 on Cloud AI 100 Ultra
+
+The [Mistral Small 4 example](../../examples/image_text_to_text/models/mistral_vision/mistral4_example.py)
+uses the [Hugging Face checkpoint](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603)
+with the Mistral3 multimodal wrapper, a Mistral4 decoder and an optional Pixtral encoder.
+The initial configuration targets one request on four device IDs with 16 cores each,
+32-token prefill chunks, a 4096-token context and MXFP6 matrix multiplication.
+Hardware fit, accuracy and throughput still need validation.
+
+**Plan host memory and storage first.** The loader expands static FP8 weights to FP16
+before export. The full model needs about 239 GB of host memory for parameters alone.
+Allow additional memory for export and compilation, plus disk space for the checkpoint,
+ONNX external data and QPCs. Set `HF_HUB_CACHE` and `QEFF_HOME` to large local volumes.
+Use a checkpoint directory containing `model.safetensors.index.json` with `--model`
+if the Hugging Face files are already available locally.
+
+Run the small CPU checks first from the repository root. They build random weights
+and compare a synthetic FP8 load, chunked image prefill, cached decode and ONNX Runtime
+outputs without downloading the checkpoint.
+
+```bash
+pytest -q tests/unit_test/models/test_model_quickcheck.py -k mistral4 -x
+```
+
+On a server with the QAIC SDK, first check compilation using two decoder layers.
+This still requires access to the checkpoint shards. Only the full run measures throughput.
+
+```bash
+export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_DEACTIVATE_ASYNC_LOAD=1
+example=examples/image_text_to_text/models/mistral_vision/mistral4_example.py
+python "$example" --smoke-compile
+python "$example" --device-ids 0 1 2 3
+```
+
+Text requests skip the vision compile. To run one image, add `--image /path/to/image.jpg`
+and `--prompt "Describe the image."`. The example resizes the image to the checkpoint's
+square resolution. Allow room for 3025 projected patches, row separators and the reply.
+
+The decoder retains 256 latent values and 64 rotary key values per layer and token.
+At 4096 tokens this uses 90 MiB of FP16 cache across 36 layers before device replication.
+The example reports the time to produce the first token and the rate over the remaining
+fixed-length decode steps, including any steps after the first end-of-sequence token.
+For a repeatable comparison, keep the prompt and generation length fixed and vary
+`--prefill-seq-len` between 16, 32 and 64. Record the QPC paths and compiler memory report
+alongside the decoded text and timings.

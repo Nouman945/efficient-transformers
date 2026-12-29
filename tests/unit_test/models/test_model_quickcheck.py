@@ -1923,6 +1923,168 @@ def _ort_qwen_logits(onnx_path: Path, qeff_model, inputs):
     return outputs["logits"].astype(np.float32)
 
 
+def _tiny_mistral4():
+    from transformers import Mistral3Config, Mistral3ForConditionalGeneration
+
+    config = Mistral3Config(
+        tie_word_embeddings=False,
+        image_token_index=10,
+        spatial_merge_size=2,
+        dtype=torch.float32,
+        text_config={
+            "model_type": "mistral4",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "q_lora_rank": 32,
+            "kv_lora_rank": 16,
+            "qk_nope_head_dim": 8,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 4,
+            "max_position_embeddings": 64,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 10000.0,
+                "factor": 8.0,
+                "original_max_position_embeddings": 8,
+                "llama_4_scaling_beta": 0.1,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+            },
+        },
+        vision_config={
+            "model_type": "pixtral",
+            "image_size": 32,
+            "patch_size": 8,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "head_dim": 8,
+        },
+    )
+    config._attn_implementation = "eager"
+    return Mistral3ForConditionalGeneration(config).eval()
+
+
+@pytest.mark.llm_model
+@torch.no_grad()
+def test_mistral4_static_fp8_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    torch.manual_seed(47)
+    hf = _tiny_mistral4()
+    hf.config.quantization_config = {
+        "quant_method": "fp8",
+        "activation_scheme": "static",
+        "weight_block_size": None,
+        "dequantize": False,
+        "modules_to_not_convert": ["model.vision_tower", "model.multi_modal_projector", "lm_head"],
+    }
+    hf.config.save_pretrained(tmp_path)
+    checkpoint = {}
+    for name, param in hf.named_parameters():
+        # Reproduce the published checkpoint's pre-conversion prefixes and scale names.
+        key = name.replace("model.language_model.", "language_model.model.")
+        if name == "lm_head.weight":
+            key = "language_model.lm_head.weight"
+        if ".mlp.experts." in name:
+            halves = 2 if name.endswith("gate_up_proj") else 1
+            scale = torch.rand(param.shape[0], halves, 1) * 0.002 + 0.001
+            quantized = (param.view(param.shape[0], halves, -1) / scale).to(torch.float8_e4m3fn)
+            checkpoint[key] = quantized.view_as(param)
+            checkpoint[key + "_scale_inv"] = scale
+            checkpoint[key + "_activation_scale"] = torch.ones(param.shape[0])
+            param.copy_((quantized.float() * scale).view_as(param))
+        elif param.ndim == 2 and (".self_attn." in name or ".shared_experts." in name):
+            scale = torch.tensor(0.003)
+            checkpoint[key] = (param / scale).to(torch.float8_e4m3fn)
+            checkpoint[key + "_scale_inv"] = scale
+            checkpoint[key.removesuffix("weight") + "activation_scale"] = torch.tensor(0.125)
+            param.copy_(checkpoint[key].float() * scale)
+        else:
+            checkpoint[key] = param.to(torch.bfloat16)
+            param.copy_(checkpoint[key])
+    save_file(checkpoint, tmp_path / "model.safetensors", metadata={"format": "pt"})
+
+    qeff = QEFFAutoModelForImageTextToText.from_pretrained(str(tmp_path), kv_offload=True, dtype=torch.float16)
+    hf.half()
+    assert not qeff.model.is_quantized
+    torch.testing.assert_close(qeff.model.lm_head.weight, hf.lm_head.weight)
+    torch.testing.assert_close(qeff.model.model.vision_tower.patch_conv.weight, hf.model.vision_tower.patch_conv.weight)
+    for actual, expected in zip(qeff.model.model.language_model.layers, hf.model.language_model.layers):
+        torch.testing.assert_close(actual.self_attn.kv_b_proj.weight, expected.self_attn.kv_b_proj.weight)
+        torch.testing.assert_close(actual.mlp.shared_experts.up_proj.weight, expected.mlp.shared_experts.up_proj.weight)
+        gate, up = expected.mlp.experts.gate_up_proj.chunk(2, dim=1)
+        torch.testing.assert_close(actual.mlp.moe_weights.gate, gate.transpose(1, 2))
+        torch.testing.assert_close(actual.mlp.moe_weights.up, up.transpose(1, 2))
+        torch.testing.assert_close(actual.mlp.moe_weights.down, expected.mlp.experts.down_proj.transpose(1, 2))
+
+
+@pytest.mark.llm_model
+@torch.no_grad()
+def test_mistral4_hf_qeff_ort_prefill_decode(tmp_path):
+    torch.manual_seed(49)
+    hf = _tiny_mistral4()
+    qeff = QEFFAutoModelForImageTextToText(deepcopy(hf), kv_offload=True)
+    pixels = torch.randn(1, 3, 32, 32)
+    # Split the four image placeholders across chunks and cross the position scaling boundary at 8.
+    ids = torch.tensor([[1, 5, 10, 10, 10, 10, 6, 7, 8, 9, 12, 13]])
+    reference = hf(input_ids=ids, pixel_values=pixels, image_sizes=torch.tensor([[32, 32]]), use_cache=True)
+    vision = qeff.vision_model.model(pixels)
+    inputs = qeff.model.get_dummy_inputs(kv_offload=True, prefill_seq_len=16)["lang"]
+    inputs["vision_embeds"] = vision
+    assert inputs["past_key_values"][0][0].shape == (1, 1, 16, 16)
+    assert inputs["past_key_values"][0][1].shape == (1, 1, 16, 8)
+    qeff.export(export_dir=tmp_path, prefill_seq_len=4, offload_pt_weights=False)
+    encoder = _ort_session(Path(qeff.vision_model.onnx_path))
+    ort_vision = encoder.run(["vision_embeds"], {"pixel_values": pixels.numpy()})[0]
+    np.testing.assert_allclose(ort_vision, vision.numpy(), atol=1e-5, rtol=1e-4)
+    decoder = _ort_session(Path(qeff.lang_model.onnx_path))
+    names = [item.name for item in decoder.get_inputs()]
+    outputs = [item.name for item in decoder.get_outputs()]
+    # The text-only compile binds just one zero row to the same dynamic vision input.
+    text_ids = torch.tensor([[1, 6, 7, 8]])
+    text_inputs = dict(
+        inputs,
+        input_ids=text_ids,
+        position_ids=torch.arange(4)[None],
+        vision_embeds=torch.zeros_like(vision[:1]),
+    )
+    feed = _flatten_qwen_ort_inputs(text_inputs, names, qeff.lang_model.model)
+    expected = hf(input_ids=text_ids, use_cache=False).logits[:, -1:]
+    np.testing.assert_allclose(decoder.run(["logits"], feed)[0], expected.numpy(), atol=1e-4, rtol=1e-4)
+
+    retained = {"vision_embeds_RetainedState": ort_vision}
+    for start, end, padding in [(0, 4, 0), (4, 8, 0), (8, 10, 2), (10, 11, 0), (11, 12, 0)]:
+        inputs["input_ids"] = F.pad(ids[:, start:end], (0, padding), value=11)
+        inputs["position_ids"] = F.pad(torch.arange(start, end)[None], (0, padding), value=-1)
+        feed = _flatten_qwen_ort_inputs(inputs, names, qeff.lang_model.model)
+        for name in names:
+            if name + "_RetainedState" in retained:
+                feed[name] = retained[name + "_RetainedState"]
+        if "image_idx_output" in retained:
+            feed["image_idx"] = retained["image_idx_output"]
+        retained = dict(zip(outputs, decoder.run(outputs, feed)))
+        logits, _, inputs["image_idx"], inputs["past_key_values"] = qeff.lang_model.model(**inputs)
+        expected = reference.logits[:, end - 1 : end]
+        torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-4)
+        np.testing.assert_allclose(retained["logits"], expected.numpy(), atol=1e-4, rtol=1e-4)
+        assert inputs["image_idx"].item() == retained["image_idx_output"].item() == min(end - 2, 4)
+        for i, (latent, key) in enumerate(inputs["past_key_values"]):
+            layer = reference.past_key_values.layers[i]
+            for name, tensor, target in (("key", latent, layer.keys), ("value", key, layer.values)):
+                torch.testing.assert_close(tensor[:, :, :end], target[:, :, :end], atol=1e-5, rtol=1e-4)
+                state = retained[f"past_{name}.{i}_RetainedState"]
+                np.testing.assert_allclose(state[:, :, :end], target[:, :, :end].numpy(), atol=1e-4, rtol=1e-4)
+
+
 @pytest.mark.parametrize("model_name,block_size", [("gpt-oss-20b", 8), ("gpt-oss-120b", 10)])
 @pytest.mark.parametrize("disagg_tlm", [False, True])
 def test_gpt_oss_dflash_compile_contract(monkeypatch, tmp_path, model_name, block_size, disagg_tlm):

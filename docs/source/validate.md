@@ -92,6 +92,7 @@
 | **Qwen3_5MoeForConditionalGeneration** | Qwen3.6       |   [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)    |      ✕          |       ✔️                 |       ✕       |     ✔️         |
 | **KimiK25ForConditionalGeneration** | Kimi-K2.5 | [moonshotai/Kimi-K2.5](https://huggingface.co/moonshotai/Kimi-K2.5) | ✕ | ✔️ | ✕ | ✔️ |
 | **Mistral3ForConditionalGeneration** | Mistral3| [mistralai/Mistral-Small-3.1-24B-Instruct-2503](https://huggingface.co/mistralai/Mistral-Small-3.1-24B-Instruct-2503)| ✕ | ✔️ | ✕  | ✕  |
+| **Mistral3ForConditionalGeneration** | Mistral Small 4 (Mistral4 decoder) | [mistralai/Mistral-Small-4-119B-2603](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) | — | [Validation pending](quick_start.md#mistral-small-4-on-cloud-ai-100-ultra) | — | — |
 
 ### Vision-Language Reranker Models (Text + Image Scoring)
 **QEff Auto Class:** `QEFFAutoModelForImageTextToText`

@@ -42,33 +42,51 @@ df -h "$HF_HUB_CACHE" "$QEFF_HOME"
 python -m pip install -e '.[test]'
 ```
 
-## 3. Test, compile and benchmark
+## 3. CPU checks
 
-From the repository root, set `devices` to four available IDs on one Ultra. For an existing local checkpoint, set `model` to the directory containing `model.safetensors.index.json` and the processor files.
+**Server result on 29 December 2026** — 2 passed in 2.67 seconds with Python 3.12.3. If you're continuing that run, [skip to the smoke compile](#4-two-layer-smoke-compile).
 
-**Pytest deletes its entire `QEFF_HOME` at startup and shutdown.** Keep the temporary override below so the tests cannot erase compiled models or logs.
+| Test | Result |
+| --- | --- |
+| `test_mistral4_static_fp8_checkpoint` | Synthetic FP8 checkpoint loading passed |
+| `test_mistral4_hf_qeff_ort_prefill_decode` | Hugging Face, QEfficient and ONNX Runtime agreed on prefill and decode |
+
+These tests use a tiny model. Loading the published 119B checkpoint, compiling for AI100 Ultra and measuring throughput remain unverified.
+
+**Pytest deletes its entire `QEFF_HOME` at startup and shutdown.** For a rerun, use the temporary override below from the repository root. The logs stay outside the test cache.
 
 ```bash
 set -o pipefail
+logs="$HOME/mistral4-logs"
+mkdir -p "$logs"
+
+test_home=$(mktemp -d) &&
+    QEFF_HOME="$test_home" python -m pytest -q tests/unit_test/models/test_model_quickcheck.py -k mistral4 -x 2>&1 |
+    tee "$logs/tests.log"
+```
+
+## 4. Two-layer smoke compile
+
+Run this block from the repository root (`cd ~/efficient-transformers` for the server checkout) with the virtualenv active and both cache paths set. Choose four available device IDs on one Ultra. This step can download the full checkpoint. To reuse a local copy, set `model` to the directory containing `model.safetensors.index.json` and the processor files.
+
+```bash
+set -o pipefail
+export HF_HUB_ENABLE_HF_TRANSFER=1 HF_DEACTIVATE_ASYNC_LOAD=1
 devices=(0 1 2 3)
 model=mistralai/Mistral-Small-4-119B-2603
 example=examples/image_text_to_text/models/mistral_vision/mistral4_example.py
 logs="$HOME/mistral4-logs"
 mkdir -p "$logs"
 
-# Both CPU tests should pass without downloading the model.
-test_home=$(mktemp -d) &&
-    QEFF_HOME="$test_home" python -m pytest -q tests/unit_test/models/test_model_quickcheck.py -k mistral4 -x 2>&1 |
-    tee "$logs/tests.log"
+python -u "$example" --model "$model" --device-ids "${devices[@]}" \
+    --smoke-compile 2>&1 | tee "$logs/smoke.log"
 ```
 
-After both tests pass, compile two layers. This can download the full checkpoint. Unused layer warnings are expected.
+Warnings about unused layers are expected. Look for `Compiled QPCs` and a successful exit. If the compile fails, stop and share `~/mistral4-logs/smoke.log`.
 
-```bash
-python -u "$example" --model "$model" --device-ids "${devices[@]}" --smoke-compile 2>&1 | tee "$logs/smoke.log"
-```
+## 5. Full benchmark
 
-Once the two-layer compile succeeds, compile all 36 layers and generate 128 tokens.
+In the same shell, compile all 36 layers and generate 128 tokens.
 
 ```bash
 python -u "$example" --model "$model" --device-ids "${devices[@]}" 2>&1 | tee "$logs/full.log"

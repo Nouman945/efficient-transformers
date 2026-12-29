@@ -1,6 +1,6 @@
 # Run Mistral Small 4 on AI100 Ultra
 
-Use Bash on a server with the QAIC SDK installed. Run each step in the same shell and stop at the first failure.
+If your login shell is csh or tcsh, run `bash` before activating the virtualenv. Run each step in the same Bash shell and stop at the first failure.
 
 ## 1. Check out the branch
 
@@ -35,7 +35,7 @@ source /path/to/venv/bin/activate
 export HF_HUB_CACHE=/path/to/huggingface/hub
 export QEFF_HOME=/path/to/qeff/mistral4
 export HF_HUB_ENABLE_HF_TRANSFER=1 HF_DEACTIVATE_ASYNC_LOAD=1
-mkdir -p "$HF_HUB_CACHE" "$QEFF_HOME/logs"
+mkdir -p "$HF_HUB_CACHE" "$QEFF_HOME"
 free -h
 df -h "$HF_HUB_CACHE" "$QEFF_HOME"
 /opt/qti-aic/tools/qaic-util -q
@@ -44,22 +44,33 @@ python -m pip install -e '.[test]'
 
 ## 3. Test, compile and benchmark
 
-Set `devices` to four available IDs on one Ultra. For an existing local checkpoint, set `model` to the directory containing `model.safetensors.index.json` and the processor files.
+From the repository root, set `devices` to four available IDs on one Ultra. For an existing local checkpoint, set `model` to the directory containing `model.safetensors.index.json` and the processor files.
+
+**Pytest deletes its entire `QEFF_HOME` at startup and shutdown.** Keep the temporary override below so the tests cannot erase compiled models or logs.
 
 ```bash
 set -o pipefail
 devices=(0 1 2 3)
 model=mistralai/Mistral-Small-4-119B-2603
 example=examples/image_text_to_text/models/mistral_vision/mistral4_example.py
-logs="$QEFF_HOME/logs"
+logs="$HOME/mistral4-logs"
+mkdir -p "$logs"
 
 # Both CPU tests should pass without downloading the model.
-python -m pytest -q tests/unit_test/models/test_model_quickcheck.py -k mistral4 -x 2>&1 | tee "$logs/tests.log" &&
+test_home=$(mktemp -d) &&
+    QEFF_HOME="$test_home" python -m pytest -q tests/unit_test/models/test_model_quickcheck.py -k mistral4 -x 2>&1 |
+    tee "$logs/tests.log"
+```
 
-# Compile two layers. This can download the full checkpoint. Unused layer warnings are expected.
-python -u "$example" --model "$model" --device-ids "${devices[@]}" --smoke-compile 2>&1 | tee "$logs/smoke.log" &&
+After both tests pass, compile two layers. This can download the full checkpoint. Unused layer warnings are expected.
 
-# Compile all 36 layers and generate 128 tokens.
+```bash
+python -u "$example" --model "$model" --device-ids "${devices[@]}" --smoke-compile 2>&1 | tee "$logs/smoke.log"
+```
+
+Once the two-layer compile succeeds, compile all 36 layers and generate 128 tokens.
+
+```bash
 python -u "$example" --model "$model" --device-ids "${devices[@]}" 2>&1 | tee "$logs/full.log"
 ```
 

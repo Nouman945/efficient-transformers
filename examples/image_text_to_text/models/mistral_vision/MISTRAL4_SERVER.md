@@ -13,6 +13,21 @@ cd efficient-transformers
 
 ## 2. Prepare the server
 
+**Claude, check the SDK first.** Run `/opt/qti-aic/tools/qaic-version-util --all`. The latest matched Platform and Apps SDKs in our research are **1.23.4.0** (17 December 2026). Skip the upgrade if both match or a newer compatible pair is installed. Never downgrade either SDK with these commands.
+
+For an upgrade on a self-managed x86-64 Ubuntu host, extract the [Platform SDK](https://softwarecenter.qualcomm.com/api/download/software/sdks/aic_platform/Linux/Debian/1.23.4.0/aic_platform.Core.1.23.4.0.Linux-AnyCPU-aic_platform.Core.1.23.4.0.Linux-AnyCPU.zip) and [Apps SDK](https://softwarecenter.qualcomm.com/api/download/software/sdks/aic_apps/Linux/Debian/1.23.4.0/aic_apps.Core.1.23.4.0.Linux-AnyCPU-aic_apps.Core.1.23.4.0.Linux-AnyCPU.zip) into the same directory. Schedule downtime and drain all card workloads first. The [Platform installer](https://qualcomm.github.io/cloud-ai-sdk-pages/latest/Getting-Started/Installation/platform-sdk.html) resets cards and can update bootloader firmware. Versions earlier than 1.19 require Qualcomm's separate upgrade procedure.
+
+```bash
+# Existing Platform SDK 1.19 or later. Set this to the parent of both extracted directories.
+sdk_dir=/path/to/extracted-sdks
+(cd "$sdk_dir/qaic-platform-sdk-1.23.4.0/x86_64/deb" && sudo ./uninstall.sh && sync &&
+    sudo ./install.sh --auto_upgrade_sbl --ecc enable --setup_mdp all) &&
+(cd "$sdk_dir/qaic-apps-1.23.4.0/x86_64/deb" && sudo ./uninstall.sh && sudo ./install.sh) &&
+/opt/qti-aic/tools/qaic-version-util --all
+```
+
+Verify both versions and the four device IDs before compiling. Use a fresh `QEFF_HOME` after an SDK upgrade to rebuild the QPCs. See Qualcomm's [Apps SDK instructions](https://qualcomm.github.io/cloud-ai-sdk-pages/latest/Getting-Started/Installation/apps-sdk.html) for other package formats.
+
 Replace the three paths with your virtualenv and cache locations. The full run expands FP8 weights to FP16 and needs **about 239 GB of host RAM for weights alone**. Allow extra RAM for compilation and disk space for the checkpoint, ONNX files and QPCs.
 
 ```bash
